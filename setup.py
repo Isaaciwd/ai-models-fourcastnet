@@ -46,7 +46,6 @@ setuptools.setup(
         "torch>=2.0.0",
         "timm>=0.6.13",
         "einops>=0.6.0",
-        "ruamel.yaml>=0.17.21",
     ],
     zip_safe=True,
     keywords="tool",

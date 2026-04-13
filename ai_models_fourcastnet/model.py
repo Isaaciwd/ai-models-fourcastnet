@@ -6,12 +6,19 @@
 # nor does it submit to any jurisdiction.
 
 
+import argparse
 import logging
 import os
+from functools import cached_property
 
 import numpy as np
 import torch
 from ai_models.model import Model
+from ai_models.sensitivity import add_sensitivity_parser_arguments
+from ai_models.sensitivity import parse_target_area
+from ai_models.sensitivity import SensitivityTarget
+from ai_models.sensitivity import target_slug
+from torch.utils.checkpoint import checkpoint
 
 from .afnonet import AFNONet, PrecipNet, unlog_tp_torch  # noqa
 
@@ -19,7 +26,6 @@ LOG = logging.getLogger(__name__)
 
 
 class FourCastNet(Model):
-    # Download
     download_url = (
         "https://get.ecmwf.int/repository/test-data/ai-models/fourcastnet/0.0/{file}"
     )
@@ -30,12 +36,11 @@ class FourCastNet(Model):
         "global_stds.npy",
     ]
 
-    # Input
     area = [90, 0, -90, 360 - 0.25]
     grid = [0.25, 0.25]
 
-    # Output
     expver = "fcnt"
+    supported_attribution_methods = ("gradient", "integrated-gradients")
 
     def __init__(self, precip_flag=True, **kwargs):
         super().__init__(**kwargs)
@@ -45,8 +50,100 @@ class FourCastNet(Model):
         self.n_lon = 1440
         self.hour_steps = 6
         self.precip_channels = 20
-
         self.backbone_channels = len(self.ordering)
+
+        default_sensitivity_path = f"{self.__class__.__name__.lower()}-sensitivity-{self.lead_time:03d}h.nc"
+        self.init_sensitivity("fourcastnet", default_sensitivity_path)
+
+    def parse_model_args(self, args):
+        parser = argparse.ArgumentParser(add_help=False)
+        add_sensitivity_parser_arguments(parser)
+        parser.add_argument(
+            "--model-checkpointing",
+            action=argparse.BooleanOptionalAction,
+            default=None,
+            help="Enable block-level checkpointing inside FourCastNet. Defaults to on in sensitivity mode.",
+        )
+        parser.add_argument(
+            "--rollout-checkpointing",
+            action=argparse.BooleanOptionalAction,
+            default=None,
+            help="Enable checkpointing across autoregressive forecast steps. Defaults to on in sensitivity mode.",
+        )
+        return parser.parse_args(args)
+
+    def parse_target_field(self, target_field=None, target_param=None, target_level=None):
+        if target_field and target_param:
+            raise ValueError("Use either --target-field or --target-param, not both")
+
+        if target_field:
+            if target_field not in self.ordering:
+                raise ValueError(
+                    f"Unknown target field '{target_field}'. Expected one of: {', '.join(self.ordering)}"
+                )
+            return target_field
+
+        if target_param is None:
+            if target_level is not None:
+                raise ValueError("--target-level requires --target-param")
+            return None
+
+        if target_param in self.param_sfc:
+            if target_level is not None:
+                raise ValueError(f"Surface target '{target_param}' does not take --target-level")
+            return target_param
+
+        pressure_params, pressure_levels = self.param_level_pl
+        if target_param in pressure_params:
+            if target_level is None:
+                raise ValueError(f"Pressure-level target '{target_param}' requires --target-level")
+            if target_level not in pressure_levels:
+                raise ValueError(
+                    f"Unsupported level {target_level} for '{target_param}'. Expected one of: {pressure_levels}"
+                )
+            resolved = f"{target_param}{target_level}"
+            if resolved not in self.ordering:
+                raise ValueError(f"Target field '{resolved}' is not available in FourCastNet")
+            return resolved
+
+        raise ValueError(f"Unsupported target parameter '{target_param}'")
+
+    def default_target(self):
+        field = self.parse_target_field(self.target_field, self.target_param, self.target_level)
+        area = parse_target_area(self.target_area)
+        if area is not None and field is None:
+            raise ValueError("--target-area requires --target-field or --target-param")
+
+        name = target_slug(field, "full-state")
+        return SensitivityTarget(name=name, field=field, area=area, metric=self.sensitivity_metric)
+
+    def config_targets(self, config):
+        targets = config.get("targets")
+        if not targets:
+            return [self.default_target()]
+
+        parsed_targets = []
+        for index, target in enumerate(targets):
+            if not isinstance(target, dict):
+                raise ValueError("Each target entry must be a mapping")
+
+            field = self.parse_target_field(
+                target_field=target.get("field"),
+                target_param=target.get("param"),
+                target_level=target.get("level"),
+            )
+            area = parse_target_area(target.get("area"))
+            if area is not None and field is None:
+                raise ValueError("Target area requires a specific target field")
+
+            metric = target.get("metric", self.sensitivity_metric)
+            if metric not in ("mean", "mean-square"):
+                raise ValueError(f"Unsupported metric '{metric}' for target {index + 1}")
+
+            name = target_slug(target.get("name"), field or f"target-{index + 1}")
+            parsed_targets.append(SensitivityTarget(name=name, field=field, area=area, metric=metric))
+
+        return parsed_targets
 
     def load_statistics(self):
         path = os.path.join(self.assets, "global_means.npy")
@@ -61,23 +158,51 @@ class FourCastNet(Model):
         self.stds = self.stds[:, : self.backbone_channels, ...]
         self.stds = self.stds.astype(np.float32)
 
+    @cached_property
+    def means_torch(self):
+        return torch.from_numpy(self.means).to(self.device)
+
+    @cached_property
+    def stds_torch(self):
+        return torch.from_numpy(self.stds).to(self.device)
+
+    @cached_property
+    def ordered_fields(self):
+        all_fields = self.all_fields
+        all_fields = all_fields.sel(
+            param_level=self.ordering, remapping={"param_level": "{param}{levelist}"}
+        )
+        return all_fields.order_by(
+            {"param_level": self.ordering},
+            remapping={"param_level": "{param}{levelist}"},
+        )
+
+    @cached_property
+    def sample_surface_field(self):
+        return self.ordered_fields.sel(param="2t")[0]
+
+    def ordered_input_numpy(self):
+        data = self.ordered_fields.to_numpy(dtype=np.float32)
+        if data.ndim == 3:
+            data = np.expand_dims(data, axis=0)
+        return data[..., :-1, :]
+
     def load_model(self, checkpoint_file, precip=False):
         out_channels = 1 if precip else self.backbone_channels
         in_channels = 20 if precip else self.backbone_channels
 
-        model = AFNONet(in_chans=in_channels, out_chans=out_channels)
+        model = AFNONet(
+            in_chans=in_channels,
+            out_chans=out_channels,
+            checkpointing=self.model_checkpointing if not precip else False,
+        )
 
         if precip:
             model = PrecipNet(backbone=model)
 
-        model.zero_grad()
-        # Load weights
+        checkpoint_data = torch.load(checkpoint_file, map_location=self.device)
 
-        checkpoint = torch.load(checkpoint_file, map_location=self.device)
-
-        asset_dim = checkpoint["model_state"][
-            tuple(checkpoint["model_state"])[1]
-        ].shape[1]
+        asset_dim = checkpoint_data["model_state"][tuple(checkpoint_data["model_state"])[1]].shape[1]
         model_dim = self.precip_channels if precip else self.backbone_channels
 
         if asset_dim != model_dim:
@@ -87,167 +212,306 @@ class FourCastNet(Model):
             )
 
         try:
-            # Try adding model weights as dictionary
-            new_state_dict = dict()
-            for k, v in checkpoint["model_state"].items():
-                name = k[7:]
+            new_state_dict = {}
+            for key, value in checkpoint_data["model_state"].items():
+                name = key[7:]
                 if name != "ged":
-                    new_state_dict[name] = v
+                    new_state_dict[name] = value
             model.load_state_dict(new_state_dict)
         except Exception:
-            model.load_state_dict(checkpoint["model_state"])
-        # Set model to eval mode and return
+            model.load_state_dict(checkpoint_data["model_state"])
+
         model.eval()
         model.to(self.device)
+        for parameter in model.parameters():
+            parameter.requires_grad_(False)
         return model
 
     def normalise(self, data, reverse=False):
-        """Normalise data using pre-saved global statistics"""
-        if reverse:
-            new_data = data * self.stds + self.means
+        if torch.is_tensor(data):
+            means = self.means_torch.to(dtype=data.dtype)
+            stds = self.stds_torch.to(dtype=data.dtype)
         else:
-            new_data = (data - self.means) / self.stds
-        return new_data
+            means = self.means
+            stds = self.stds
+
+        if reverse:
+            return data * stds + means
+        return (data - means) / stds
 
     unlog_tp_torch = unlog_tp_torch
-
-    def copy_extend(self, data):
-        return np.concatenate((data, data[:, :, [-1], :]), axis=2)
 
     def nan_extend(self, data):
         return np.concatenate(
             (data, np.full_like(data[:, :, [-1], :], np.nan, dtype=data.dtype)), axis=2
         )
 
-    def run(self):
-        self.load_statistics()
+    @property
+    def longitudes(self):
+        return np.arange(self.n_lon, dtype=np.float32) * self.grid[1]
 
-        all_fields = self.all_fields
-        all_fields = all_fields.sel(
-            param_level=self.ordering, remapping={"param_level": "{param}{levelist}"}
-        )
-        all_fields = all_fields.order_by(
-            {"param_level": self.ordering},
-            remapping={"param_level": "{param}{levelist}"},
-        )
+    @property
+    def latitudes(self):
+        return 90.0 - np.arange(self.n_lat, dtype=np.float32) * self.grid[0]
 
-        if LOG.isEnabledFor(logging.DEBUG):
-            LOG.debug("Field ordering:")
-            for i, (field, name) in enumerate(zip(all_fields, self.ordering)):
-                LOG.debug("Field %d %r %s", i, field, name)
+    def target_weights(self, output, area):
+        latitudes = torch.from_numpy(self.latitudes).to(device=output.device, dtype=output.dtype)
+        longitudes = torch.from_numpy(self.longitudes).to(device=output.device, dtype=output.dtype)
 
-        all_fields_numpy = all_fields.to_numpy(dtype=np.float32)[np.newaxis, :, :-1, :]
+        lat_weights = torch.cos(torch.deg2rad(latitudes)).clamp_min(0)
+        lat_mask = torch.ones_like(lat_weights, dtype=torch.bool)
+        lon_mask = torch.ones_like(longitudes, dtype=torch.bool)
 
-        if LOG.isEnabledFor(logging.DEBUG):
-            LOG.debug("Mean/stdev:")
+        if area is not None:
+            north, west, south, east = area
+            lat_mask = (latitudes <= north) & (latitudes >= south)
+            if west <= east:
+                lon_mask = (longitudes >= west) & (longitudes <= east)
+            else:
+                lon_mask = (longitudes >= west) | (longitudes <= east)
 
-            for i, name in enumerate(self.ordering):
-                LOG.debug(
-                    "    %s %s %s %s %s %s",
-                    name,
-                    self.means[:, i].flatten(),
-                    self.stds[:, i].flatten(),
-                    np.mean(all_fields_numpy[:, i]),
-                    np.std(all_fields_numpy[:, i]),
-                    abs(np.mean(all_fields_numpy[:, i]) - self.means[:, i].flatten())
-                    / max(
-                        abs(self.means[:, i].flatten()),
-                        abs(np.mean(all_fields_numpy[:, i])),
-                    ),
-                )
+        weights = lat_weights[:, None] * lat_mask.to(output.dtype)[:, None] * lon_mask.to(output.dtype)[None, :]
 
-        all_fields_numpy = self.normalise(all_fields_numpy)
+        if not torch.any(weights > 0):
+            raise ValueError("Selected target area does not overlap the FourCastNet grid")
 
-        backbone_ckpt = os.path.join(self.assets, "backbone.ckpt")
-        with self.timer(f"Loading {backbone_ckpt}"):
-            backbone_model = self.load_model(backbone_ckpt)
+        return weights / weights.sum()
+
+    def integrated_gradients_baseline(self, input_state):
+        baseline_mode = getattr(self, "ig_baseline", "zero")
+        if baseline_mode == "zero":
+            return torch.zeros_like(input_state)
+
+        if baseline_mode == "climatology":
+            baseline = torch.as_tensor(self.means, device=input_state.device, dtype=input_state.dtype)
+            return baseline.expand_as(input_state)
+
+        raise ValueError(f"Unsupported integrated gradients baseline: {baseline_mode}")
+
+    def integrated_gradients(self, model, input_state, objective_fn):
+        steps = int(self.ig_steps)
+        baseline = self.integrated_gradients_baseline(input_state).detach()
+        delta = input_state - baseline
+        accum = torch.zeros_like(input_state)
+
+        for step in range(1, steps + 1):
+            alpha = float(step) / float(steps)
+            interpolated = (baseline + alpha * delta).detach().requires_grad_(True)
+            objective = objective_fn(interpolated)
+            gradient = torch.autograd.grad(objective, interpolated)[0]
+            accum = accum + gradient
+
+        average_gradient = accum / float(steps)
+        return delta * average_gradient
+
+    def _objective_from_input(self, model, input_state, forecast_steps):
+        state = self.normalise(input_state)
+        objective_state = None
+
+        for _ in range(forecast_steps):
+            output = self.model_step(model, state)
+            state = output
+            objective_state = output
+
+        if objective_state is None:
+            raise ValueError("Sensitivity rollout produced no prediction steps")
+
+        return objective_state
+
+    def sensitivity_objective(self, output, target):
+        metric = target.metric
+
+        if target.field is None:
+            if metric == "mean":
+                return output.mean()
+            if metric == "mean-square":
+                return output.square().mean()
+            raise ValueError(f"Unsupported sensitivity metric: {metric}")
+
+        channel_index = self.ordering.index(target.field)
+        target_field = self.normalise(output, reverse=True)[:, channel_index, ...]
+        weights = self.target_weights(target_field, target.area)
+
+        if metric == "mean":
+            return (target_field * weights).sum()
+        if metric == "mean-square":
+            return (target_field.square() * weights).sum()
+        raise ValueError(f"Unsupported sensitivity metric: {metric}")
+
+    def model_step(self, model, state):
+        if self.rollout_checkpointing and torch.is_grad_enabled():
+            return checkpoint(model, state, use_reentrant=False)
+        return model(state)
+
+    def write_forecast_step(self, output, step):
+        denormalised = self.normalise(output.detach().cpu().numpy(), reverse=True)
+        output_grid = self.nan_extend(denormalised)
+        for index, field in enumerate(self.ordered_fields):
+            self.write(output_grid[0, index, ...], check_nans=True, template=field, step=step)
+        return denormalised
+
+    def log_output_statistics(self, output, title):
+        LOG.debug("%s: %s", title, output.shape)
+        for channel, name in enumerate(self.ordering):
+            LOG.debug(
+                "    %s mean=%s std=%s min=%s max=%s",
+                name,
+                np.mean(output[:, channel]),
+                np.std(output[:, channel]),
+                np.amin(output[:, channel]),
+                np.amax(output[:, channel]),
+            )
+
+    def forecast_step_count(self):
+        if self.lead_time <= 0:
+            raise ValueError(f"lead_time must be positive, got {self.lead_time}")
+        if self.lead_time % self.hour_steps != 0:
+            raise ValueError(
+                f"For FourCastNet, lead_time must be a multiple of {self.hour_steps} hours; got {self.lead_time}"
+            )
+        return self.lead_time // self.hour_steps
+
+    def run_forecast(self, backbone_model, input_state):
+        forecast_steps = self.forecast_step_count()
+        precip_model = None
+        state = input_state
 
         if self.precip_flag:
             precip_ckpt = os.path.join(self.assets, "precip.ckpt")
             with self.timer(f"Loading {precip_ckpt}"):
                 precip_model = self.load_model(precip_ckpt, precip=True)
+            self.accumulate = torch.zeros((1, 1, self.n_lat, self.n_lon), dtype=torch.float32)
 
-        # Run the inference session
-        input_iter = torch.from_numpy(all_fields_numpy).to(self.device)
-        self.hour_steps = 6
+        with torch.inference_mode():
+            with self.stepper(self.hour_steps) as stepper:
+                for forecast_index in range(forecast_steps):
+                    output = self.model_step(backbone_model, state)
+                    state = output
 
-        if self.precip_flag:
-            self.accumulate = torch.zeros((1, 1, self.n_lat, self.n_lon))
+                    if self.precip_flag:
+                        precip_output = precip_model(output[:, : self.precip_channels, ...])
+                        self.accumulate += self.unlog_tp_torch(precip_output.detach().cpu())
 
-        sample_sfc = all_fields.sel(param="2t")[0]
+                    if forecast_index == 0 and LOG.isEnabledFor(logging.DEBUG):
+                        self.log_output_statistics(
+                            output.detach().cpu().numpy(),
+                            "Mean/stdev of normalised values",
+                        )
 
-        if self.precip_flag:
-            self.write_input_fields(all_fields, ["tp"], sample_sfc)
+                    step = (forecast_index + 1) * self.hour_steps
+                    denormalised = self.write_forecast_step(output, step)
+
+                    if forecast_index == 0 and LOG.isEnabledFor(logging.DEBUG):
+                        self.log_output_statistics(
+                            denormalised,
+                            "Mean/stdev of denormalised values",
+                        )
+
+                    if self.precip_flag:
+                        precip_output = self.nan_extend(self.accumulate.numpy())
+                        self.write(
+                            precip_output.squeeze(),
+                            check_nans=True,
+                            template=self.sample_surface_field,
+                            step=step,
+                            param="tp",
+                            stepType="accum",
+                        )
+
+                    stepper(forecast_index, step)
+
+    def run_sensitivity(self, backbone_model, input_state):
+        forecast_steps = self.forecast_step_count()
+        input_state = input_state.requires_grad_(True)
+        state = self.normalise(input_state)
+        objective_state = None
+
+        with self.stepper(self.hour_steps) as stepper:
+            for forecast_index in range(forecast_steps):
+                output = self.model_step(backbone_model, state)
+                state = output
+
+                if forecast_index == 0 and LOG.isEnabledFor(logging.DEBUG):
+                    self.log_output_statistics(
+                        output.detach().cpu().numpy(),
+                        "Mean/stdev of normalised values",
+                    )
+
+                step = (forecast_index + 1) * self.hour_steps
+                denormalised = self.write_forecast_step(output, step)
+
+                if forecast_index == 0 and LOG.isEnabledFor(logging.DEBUG):
+                    self.log_output_statistics(
+                        denormalised,
+                        "Mean/stdev of denormalised values",
+                    )
+
+                objective_state = output
+                stepper(forecast_index, step)
+
+        objectives = []
+        for target in self.sensitivity_manager.targets:
+            self.sensitivity_manager.current_target = target
+            objectives.append(self.sensitivity_manager.objective(objective_state, target))
+
+        gradients = []
+        objective_values = []
+        if self.attribution_method == "gradient":
+            for index, objective in enumerate(objectives):
+                gradient = torch.autograd.grad(
+                    objective,
+                    input_state,
+                    retain_graph=(index < len(objectives) - 1),
+                )[0]
+                gradients.append(gradient.detach().cpu().numpy())
+                objective_values.append(float(objective.detach().cpu()))
+        elif self.attribution_method == "integrated-gradients":
+
+            def make_objective_function(target):
+                def objective_fn(interpolated_input):
+                    output_state = self._objective_from_input(backbone_model, interpolated_input, forecast_steps)
+                    self.sensitivity_manager.current_target = target
+                    return self.sensitivity_manager.objective(output_state, target)
+
+                return objective_fn
+
+            for target in self.sensitivity_manager.targets:
+                self.sensitivity_manager.current_target = target
+                objective_fn = make_objective_function(target)
+                attribution = self.integrated_gradients(backbone_model, input_state.detach(), objective_fn)
+                objective = objective_fn(input_state)
+                gradients.append(attribution.detach().cpu().numpy())
+                objective_values.append(float(objective.detach().cpu()))
         else:
-            self.write_input_fields(all_fields)
+            raise ValueError(f"Unsupported attribution method: {self.attribution_method}")
 
-        torch.set_grad_enabled(False)
+        stacked_gradients = np.stack(gradients, axis=0)
+        self.sensitivity_manager.save(stacked_gradients, objective_values)
 
-        with self.stepper(6) as stepper:
-            for i in range(self.lead_time // self.hour_steps):
-                output = backbone_model(input_iter)
-                if self.precip_flag:
-                    precip_output = precip_model(output[:, : self.precip_channels, ...])
-                    self.accumulate += unlog_tp_torch(precip_output.cpu())
+    def run(self):
+        self.load_statistics()
 
-                input_iter = output
+        if self.sensitivity_config and not self.sensitivity:
+            self.sensitivity = True
 
-                if i == 0 and LOG.isEnabledFor(logging.DEBUG):
-                    LOG.debug("Mean/stdev of normalised values: %s", output.shape)
+        backbone_ckpt = os.path.join(self.assets, "backbone.ckpt")
+        with self.timer(f"Loading {backbone_ckpt}"):
+            backbone_model = self.load_model(backbone_ckpt)
 
-                    for j, name in enumerate(self.ordering):
-                        LOG.debug(
-                            "    %s %s %s %s %s",
-                            name,
-                            np.mean(output[:, j].cpu().numpy()),
-                            np.std(output[:, j].cpu().numpy()),
-                            np.amin(output[:, j].cpu().numpy()),
-                            np.amax(output[:, j].cpu().numpy()),
-                        )
+        input_state = torch.from_numpy(self.ordered_input_numpy()).to(self.device)
 
-                # Save the results
-                step = (i + 1) * 6
-                output = self.nan_extend(
-                    self.normalise(output.cpu().numpy(), reverse=True)
-                )
+        if self.sensitivity:
+            self.write_input_fields(self.ordered_fields)
+            self.run_sensitivity(backbone_model, input_state)
+            return
 
-                if i == 0 and LOG.isEnabledFor(logging.DEBUG):
-                    LOG.debug("Mean/stdev of denormalised values: %s", output.shape)
+        if self.precip_flag:
+            self.write_input_fields(self.ordered_fields, ["tp"], self.sample_surface_field)
+        else:
+            self.write_input_fields(self.ordered_fields)
 
-                    for j, name in enumerate(self.ordering):
-                        LOG.debug(
-                            "    %s mean=%s std=%s min=%s max=%s %s %s",
-                            name,
-                            np.mean(output[:, j]),
-                            np.std(output[:, j]),
-                            np.amin(output[:, j]),
-                            np.amax(output[:, j]),
-                            self.means[:, j].flatten(),
-                            self.stds[:, j].flatten(),
-                        )
-
-                if self.precip_flag:
-                    precip_output = self.nan_extend(self.accumulate.numpy())
-
-                for k, fs in enumerate(all_fields):
-                    self.write(
-                        output[0, k, ...],
-                        check_nans=True,
-                        template=fs,
-                        step=step,
-                    )
-
-                if self.precip_flag:
-                    self.write(
-                        precip_output.squeeze(),
-                        check_nans=True,
-                        template=sample_sfc,
-                        step=step,
-                        param="tp",
-                        stepType="accum",
-                    )
-
-                stepper(i, step)
+        input_state = self.normalise(input_state)
+        self.run_forecast(backbone_model, input_state)
 
 
 class FourCastNet0(FourCastNet):

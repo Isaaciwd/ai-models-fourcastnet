@@ -54,6 +54,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 from einops import rearrange
 from timm.models.layers import DropPath, trunc_normal_
+from torch.utils.checkpoint import checkpoint
 
 
 def unlog_tp_torch(x, eps=1e-5):
@@ -88,22 +89,33 @@ class Mlp(nn.Module):
         out_features=None,
         act_layer=nn.GELU,
         drop=0.0,
+        checkpointing=False,
     ):
         super().__init__()
         out_features = out_features or in_features
         hidden_features = hidden_features or in_features
+        self.checkpointing = checkpointing
         self.fc1 = nn.Linear(in_features, hidden_features)
         self.act = act_layer()
         self.fc2 = nn.Linear(hidden_features, out_features)
         self.drop = nn.Dropout(drop)
 
-    def forward(self, x):
+    def fwd(self, x):
         x = self.fc1(x)
         x = self.act(x)
         x = self.drop(x)
         x = self.fc2(x)
         x = self.drop(x)
         return x
+
+    @torch.jit.ignore
+    def checkpoint_forward(self, x):
+        return checkpoint(self.fwd, x, use_reentrant=False)
+
+    def forward(self, x):
+        if self.checkpointing and torch.is_grad_enabled():
+            return self.checkpoint_forward(x)
+        return self.fwd(x)
 
 
 class AFNO2D(nn.Module):
@@ -289,8 +301,10 @@ class Block(nn.Module):
         num_blocks=8,
         sparsity_threshold=0.01,
         hard_thresholding_fraction=1.0,
+        checkpointing=False,
     ):
         super().__init__()
+        self.checkpointing = checkpointing
         self.norm1 = norm_layer(dim)
         self.filter = AFNO2D(
             dim, num_blocks, sparsity_threshold, hard_thresholding_fraction
@@ -304,10 +318,11 @@ class Block(nn.Module):
             hidden_features=mlp_hidden_dim,
             act_layer=act_layer,
             drop=drop,
+            checkpointing=checkpointing,
         )
         self.double_skip = double_skip
 
-    def forward(self, x):
+    def _forward(self, x):
         residual = x
         x = self.norm1(x)
         x = self.filter(x)
@@ -321,6 +336,15 @@ class Block(nn.Module):
         x = self.drop_path(x)
         x = x + residual
         return x
+
+    @torch.jit.ignore
+    def checkpoint_forward(self, x):
+        return checkpoint(self._forward, x, use_reentrant=False)
+
+    def forward(self, x):
+        if self.checkpointing and torch.is_grad_enabled():
+            return self.checkpoint_forward(x)
+        return self._forward(x)
 
 
 class PrecipNet(nn.Module):
@@ -363,8 +387,10 @@ class AFNONet(nn.Module):
         num_blocks=8,
         sparsity_threshold=0.01,
         hard_thresholding_fraction=1.0,
+        checkpointing=False,
     ):
         super().__init__()
+        self.checkpointing = checkpointing
         self.img_size = img_size
         self.patch_size = patch_size
         self.in_chans = in_chans
@@ -400,6 +426,7 @@ class AFNONet(nn.Module):
                     num_blocks=self.num_blocks,
                     sparsity_threshold=sparsity_threshold,
                     hard_thresholding_fraction=hard_thresholding_fraction,
+                    checkpointing=checkpointing,
                 )
                 for i in range(depth)
             ]
